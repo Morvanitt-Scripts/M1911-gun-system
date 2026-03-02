@@ -1,0 +1,457 @@
+-[[
+    ============================================================
+    REALISTIC FIRST-PERSON GUN SYSTEM
+    Lua (Framework-agnostic — adapt hooks to Roblox / LÖVE / etc.)
+    ============================================================
+
+    Actions supported:
+      • Shoot        — fires a round, ejects casing, handles empty-chamber
+      • Reload       — tactical (keeps +1) or empty reload
+      • Chamber      — manually rack the slide / bolt
+      • Shove (melee)— push/hit with the gun
+      • Aim (ADS)    — toggle aim-down-sights
+    ============================================================
+--]]
+
+------------------------------------------------------------------------
+-- CONFIGURATION
+------------------------------------------------------------------------
+
+local GUN_CONFIG = {
+    name             = "M1911",
+    magCapacity      = 7,       -- rounds per magazine
+    startWithChambered = true,  -- is a round already chambered on spawn?
+
+    -- Timings (seconds)
+    fireRate         = 0.12,    -- minimum time between shots
+    reloadTimeTactical = 1.8,   -- reload when mag is not fully empty (keeps +1)
+    reloadTimeEmpty  = 2.4,     -- reload from completely empty (rack required after)
+    chamberTime      = 0.6,     -- time to rack the slide
+    shoveTime        = 0.5,     -- time the shove animation takes
+    aimInTime        = 0.15,    -- time to raise sights
+    aimOutTime       = 0.10,    -- time to lower sights
+
+    -- Recoil (abstract units — map to your engine's camera shake)
+    recoilVertical   = 1.2,
+    recoilHorizontal = 0.3,
+
+    -- Spread (degrees) — hip vs ADS
+    spreadHip        = 3.5,
+    spreadADS        = 0.8,
+
+    -- Shove damage / force
+    shoveDamage      = 15,
+    shoveRange       = 1.5,     -- meters / units
+
+    -- Reserves
+    maxReserveAmmo   = 49,      -- total extra rounds carried
+}
+
+------------------------------------------------------------------------
+-- STATE
+------------------------------------------------------------------------
+
+local GunState = {
+    -- Ammo
+    chambered        = GUN_CONFIG.startWithChambered,
+    magAmmo          = GUN_CONFIG.magCapacity,
+    reserveAmmo      = GUN_CONFIG.maxReserveAmmo,
+
+    -- Status flags
+    isAiming         = false,
+    isBusy           = false,   -- true during animations (reload, chamber, shove)
+    isAimTransition  = false,
+
+    -- Timers
+    lastFireTime     = 0,
+    busyUntil        = 0,
+
+    -- Extra magazines (optional bookkeeping)
+    totalShot        = 0,
+}
+
+------------------------------------------------------------------------
+-- UTILITY
+------------------------------------------------------------------------
+
+local function getTime()
+    -- Replace with your engine's time function, e.g. tick(), love.timer.getTime()
+    return os.clock()
+end
+
+local function log(msg)
+    print(string.format("[GUN | %.2fs] %s", getTime(), msg))
+end
+
+local function isBusy()
+    if GunState.isBusy and getTime() < GunState.busyUntil then
+        return true
+    end
+    -- Auto-clear busy flag when timer expires
+    if GunState.isBusy then
+        GunState.isBusy = false
+    end
+    return false
+end
+
+local function setBusy(duration)
+    GunState.isBusy  = true
+    GunState.busyUntil = getTime() + duration
+end
+
+------------------------------------------------------------------------
+-- ENGINE HOOKS  (replace with real engine calls)
+------------------------------------------------------------------------
+
+-- Called to actually cast a ray / deal damage
+local function Engine_FireProjectile(spread)
+    log(string.format("  >> Projectile fired | spread=%.2f°", spread))
+    -- e.g. workspace:Raycast(...) in Roblox
+    --      love.physics raycast in LÖVE, etc.
+end
+
+-- Eject a shell casing into the world
+local function Engine_EjectCasing()
+    log("  >> Casing ejected")
+end
+
+-- Apply camera recoil
+local function Engine_ApplyRecoil(vertical, horizontal)
+    log(string.format("  >> Recoil  V=%.2f  H=%.2f", vertical, horizontal))
+end
+
+-- Play an animation / sound
+local function Engine_PlayAnimation(name)
+    log(string.format("  >> Animation: [%s]", name))
+end
+
+-- Apply shove force / damage to whatever is in front
+local function Engine_Shove(damage, range)
+    log(string.format("  >> Shove! damage=%d  range=%.1f", damage, range))
+    -- Raycast forward, if hit: apply damage & knockback
+end
+
+-- Update the HUD ammo display
+local function Engine_UpdateHUD()
+    local chamber = GunState.chambered and "1" or "0"
+    log(string.format("  [HUD] Mag:%d+%s  Reserve:%d  Aim:%s",
+        GunState.magAmmo, chamber,
+        GunState.reserveAmmo,
+        GunState.isAiming and "ADS" or "Hip"))
+end
+
+------------------------------------------------------------------------
+-- SHOOT
+------------------------------------------------------------------------
+
+--[[
+    Shoot():
+    • Checks busy state and fire-rate cooldown
+    • Requires a chambered round
+    • Ejects casing, fires projectile, applies recoil
+    • Marks the gun as needing a new round chambered if mag is empty
+--]]
+function GunSystem_Shoot()
+    if isBusy() then
+        log("SHOOT blocked — gun is busy")
+        return false
+    end
+
+    local now = getTime()
+    if now - GunState.lastFireTime < GUN_CONFIG.fireRate then
+        log("SHOOT blocked — fire rate limit")
+        return false
+    end
+
+    if not GunState.chambered then
+        log("SHOOT — *click* chamber is empty! Rack the slide.")
+        Engine_PlayAnimation("dry_fire")
+        return false
+    end
+
+    -- Fire!
+    GunState.chambered    = false
+    GunState.lastFireTime = now
+    GunState.totalShot    = GunState.totalShot + 1
+
+    local spread = GunState.isAiming and GUN_CONFIG.spreadADS or GUN_CONFIG.spreadHip
+    Engine_PlayAnimation("fire")
+    Engine_EjectCasing()
+    Engine_FireProjectile(spread)
+    Engine_ApplyRecoil(GUN_CONFIG.recoilVertical, GUN_CONFIG.recoilHorizontal)
+
+    -- Auto-feed next round from mag
+    if GunState.magAmmo > 0 then
+        GunState.magAmmo  = GunState.magAmmo - 1
+        GunState.chambered = true
+        log(string.format("SHOOT — fired. Mag:%d  Chambered:true", GunState.magAmmo))
+    else
+        log("SHOOT — fired last round. Slide locks back. Reload!")
+        Engine_PlayAnimation("slide_lock")
+    end
+
+    Engine_UpdateHUD()
+    return true
+end
+
+------------------------------------------------------------------------
+-- RELOAD
+------------------------------------------------------------------------
+
+--[[
+    Reload():
+    Two paths:
+      A) Tactical reload — mag still has ammo or a round is chambered.
+         The partial mag is swapped out; the chambered round is KEPT,
+         so effective capacity = magCapacity + 1 (the chambered round).
+      B) Empty reload — nothing in chamber, slide locked back.
+         After reload the gun must be chambered manually (rack slide),
+         OR the reload animation does it automatically (set
+         autoChambersOnEmptyReload = true in config if desired).
+--]]
+
+GUN_CONFIG.autoChambersOnEmptyReload = true   -- set false for manual rack
+
+function GunSystem_Reload()
+    if isBusy() then
+        log("RELOAD blocked — gun is busy")
+        return false
+    end
+
+    if GunState.reserveAmmo <= 0 then
+        log("RELOAD — no reserve ammo!")
+        return false
+    end
+
+    if GunState.magAmmo == GUN_CONFIG.magCapacity and GunState.chambered then
+        log("RELOAD — already full")
+        return false
+    end
+
+    local emptyReload = (not GunState.chambered) and (GunState.magAmmo == 0)
+    local duration    = emptyReload and GUN_CONFIG.reloadTimeEmpty
+                                     or  GUN_CONFIG.reloadTimeTactical
+
+    setBusy(duration)
+
+    if emptyReload then
+        Engine_PlayAnimation("reload_empty")
+        log(string.format("RELOAD (empty) started — %.1fs", duration))
+
+        -- Schedule completion (in a real engine use a callback/timer)
+        -- Here we simulate immediate resolution for demonstration:
+        GunSystem_CompleteReload(true)
+    else
+        Engine_PlayAnimation("reload_tactical")
+        log(string.format("RELOAD (tactical) started — %.1fs", duration))
+        GunSystem_CompleteReload(false)
+    end
+
+    return true
+end
+
+function GunSystem_CompleteReload(wasEmpty)
+    -- How many rounds can we put in the mag?
+    local needed = GUN_CONFIG.magCapacity - GunState.magAmmo
+    local taken  = math.min(needed, GunState.reserveAmmo)
+
+    GunState.magAmmo     = GunState.magAmmo + taken
+    GunState.reserveAmmo = GunState.reserveAmmo - taken
+
+    if wasEmpty then
+        if GUN_CONFIG.autoChambersOnEmptyReload then
+            -- The reload animation racks the slide
+            if GunState.magAmmo > 0 then
+                GunState.magAmmo   = GunState.magAmmo - 1
+                GunState.chambered = true
+                Engine_PlayAnimation("auto_chamber")
+                log("RELOAD complete — auto-chambered a round.")
+            end
+        else
+            log("RELOAD complete — rack the slide to chamber a round.")
+        end
+    else
+        log("RELOAD complete — tactical, round kept in chamber.")
+    end
+
+    Engine_UpdateHUD()
+end
+
+------------------------------------------------------------------------
+-- CHAMBER (Rack the Slide)
+------------------------------------------------------------------------
+
+--[[
+    Chamber():
+    • Ejects any existing round from the chamber (wasted!)
+    • Feeds the top round from the mag into the chamber
+    • Used to: clear a potential misfeed, chamber after empty reload,
+      or perform a press-check.
+--]]
+function GunSystem_Chamber()
+    if isBusy() then
+        log("CHAMBER blocked — gun is busy")
+        return false
+    end
+
+    if GunState.magAmmo == 0 and not GunState.chambered then
+        log("CHAMBER — nothing to chamber, mag is empty.")
+        Engine_PlayAnimation("rack_empty")
+        return false
+    end
+
+    setBusy(GUN_CONFIG.chamberTime)
+    Engine_PlayAnimation("rack_slide")
+
+    -- Eject existing round (lost!)
+    if GunState.chambered then
+        log("CHAMBER — ejecting existing round (wasted).")
+        Engine_EjectCasing()
+        GunState.chambered = false
+    end
+
+    -- Feed from mag
+    if GunState.magAmmo > 0 then
+        GunState.magAmmo   = GunState.magAmmo - 1
+        GunState.chambered = true
+        log(string.format("CHAMBER — round chambered from mag. Mag:%d", GunState.magAmmo))
+    else
+        log("CHAMBER — mag empty, nothing chambered.")
+    end
+
+    Engine_UpdateHUD()
+    return true
+end
+
+------------------------------------------------------------------------
+-- SHOVE (Gun Melee)
+------------------------------------------------------------------------
+
+--[[
+    Shove():
+    • A quick butt-stroke / push with the gun
+    • Interrupts aiming
+    • Short busy window — cannot shoot mid-shove
+--]]
+function GunSystem_Shove()
+    if isBusy() then
+        log("SHOVE blocked — gun is busy")
+        return false
+    end
+
+    setBusy(GUN_CONFIG.shoveTime)
+
+    -- Drop out of ADS
+    if GunState.isAiming then
+        GunSystem_SetAim(false)
+    end
+
+    Engine_PlayAnimation("shove")
+    Engine_Shove(GUN_CONFIG.shoveDamage, GUN_CONFIG.shoveRange)
+    log("SHOVE — executed")
+
+    return true
+end
+
+------------------------------------------------------------------------
+-- AIM (ADS Toggle)
+------------------------------------------------------------------------
+
+--[[
+    SetAim(state):
+    • Raises or lowers the sights
+    • Reduces spread while true
+    • Cannot ADS while the gun is busy (reloading, shoving)
+--]]
+function GunSystem_SetAim(aimIn)
+    if aimIn == GunState.isAiming then return end
+
+    if aimIn and isBusy() then
+        log("AIM blocked — gun is busy")
+        return
+    end
+
+    GunState.isAiming = aimIn
+    local animName    = aimIn and "aim_in" or "aim_out"
+    local duration    = aimIn and GUN_CONFIG.aimInTime or GUN_CONFIG.aimOutTime
+    Engine_PlayAnimation(animName)
+    log(string.format("AIM — %s (%.2fs transition)", aimIn and "ADS" or "Hip", duration))
+    Engine_UpdateHUD()
+end
+
+-- Convenience toggles
+function GunSystem_AimIn()  GunSystem_SetAim(true)  end
+function GunSystem_AimOut() GunSystem_SetAim(false) end
+
+------------------------------------------------------------------------
+-- STATUS / DEBUG
+------------------------------------------------------------------------
+
+function GunSystem_PrintStatus()
+    print("========================================")
+    print(string.format("  Gun     : %s", GUN_CONFIG.name))
+    print(string.format("  Chamber : %s", GunState.chambered and "LOADED" or "EMPTY"))
+    print(string.format("  Mag     : %d / %d", GunState.magAmmo, GUN_CONFIG.magCapacity))
+    print(string.format("  Reserve : %d / %d", GunState.reserveAmmo, GUN_CONFIG.maxReserveAmmo))
+    print(string.format("  Mode    : %s", GunState.isAiming and "ADS" or "Hip-fire"))
+    print(string.format("  Busy    : %s", isBusy() and "YES" or "no"))
+    print(string.format("  Shots   : %d total", GunState.totalShot))
+    print("========================================")
+end
+
+------------------------------------------------------------------------
+-- INPUT BINDING EXAMPLE
+-- Wire these to your engine's input events
+------------------------------------------------------------------------
+
+--[[
+    Example key / button bindings (pseudo-code):
+
+    on_mouse1_down()   → GunSystem_Shoot()
+    on_mouse1_hold()   → GunSystem_Shoot()          -- for semi-auto, debounce yourself
+    on_mouse2_down()   → GunSystem_AimIn()
+    on_mouse2_up()     → GunSystem_AimOut()
+    on_r_pressed()     → GunSystem_Reload()
+    on_b_pressed()     → GunSystem_Chamber()        -- rack slide
+    on_v_pressed()     → GunSystem_Shove()
+    on_f_pressed()     → GunSystem_PrintStatus()    -- debug
+--]]
+
+------------------------------------------------------------------------
+-- QUICK DEMO  (runs when file is executed directly)
+------------------------------------------------------------------------
+
+print("\n=== GUN SYSTEM DEMO ===\n")
+
+GunSystem_PrintStatus()
+
+print("\n-- Aim in --")
+GunSystem_AimIn()
+
+print("\n-- Fire 3 rounds --")
+GunSystem_Shoot()
+GunSystem_Shoot()
+GunSystem_Shoot()
+
+print("\n-- Aim out --")
+GunSystem_AimOut()
+
+print("\n-- Shove an enemy --")
+GunSystem_Shove()
+
+print("\n-- Tactical reload --")
+GunSystem_Reload()
+
+print("\n-- Drain mag to empty --")
+for i = 1, GUN_CONFIG.magCapacity + 1 do
+    GunSystem_Shoot()
+end
+
+print("\n-- Empty reload (auto-chambers) --")
+GunSystem_Reload()
+
+print("\n-- Manual rack (wastes chambered round) --")
+GunSystem_Chamber()
+
+print("\n-- Final status --")
+GunSystem_PrintStatus()
